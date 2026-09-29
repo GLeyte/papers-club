@@ -1,269 +1,481 @@
-# Roadmap para construir um Knowledge Graph a partir da documentação das bases de um sistema
+# Relatório: Roadmap de Knowledge Graph para a documentação de tabelas na AWS
 
-Para o seu caso, que é documentação de bancos de dados, a melhor estratégia é **extração determinística primeiro e LLM depois**. Tire tabelas, colunas, tipos e FKs direto do catálogo do banco (information_schema) ou dos dicionários de dados estruturados. Guarde os LLMs para o que só existe em texto livre: regras de negócio, sinônimos e conceitos de negócio. Por baixo de tudo, defina uma ontologia pequena e explícita. Chegar lá leva de 4 a 6 meses em tempo parcial. O caminho vai dos fundamentos (Hogan et al.), passa por modelagem e ontologias (RDF/OWL/SKOS/DCAT), por um projeto-piloto com um banco de exemplo (Chinook ou Northwind) e termina no projeto final.
+**Data:** 28 de setembro de 2026
+**Base:** "KG - roadmap.md" (versão Amazon Neptune) e "KG - roadmap - pure.md" (versão agnóstica), adaptados ao cenário de documentação padronizada de tabelas.
 
-## TL;DR
+---
 
-- **O que estudar:** fundamentos de KG (triplas, grafos de propriedades vs. RDF); ontologias e vocabulários (RDFS, OWL, SKOS, DCAT 3, R2RML/Direct Mapping); consultas (Cypher/GQL e SPARQL); extração de informação (NER, relações, resolução de entidades); construção de KGs com LLMs (LLMGraphTransformer, PropertyGraphIndex, Neo4j LLM Graph Builder, GraphRAG); e validação (SHACL). Leitura obrigatória: o livro gratuito *Knowledge Graphs* (kgbook.org) e o survey de Pan et al. sobre LLMs + KGs.
-- **Stack recomendada para quem está começando:** Neo4j (property graph) com Python, extração estruturada do catálogo SQL e um LLM restrito a um schema fixo (`allowed_nodes`/`allowed_relationships` ou `SchemaLLMPathExtractor` com `strict=True`). Mantenha a ontologia versionada em Turtle e use a abordagem RDF (rdflib + SHACL + SPARQL) quando interoperabilidade e validação formal forem requisitos.
-- **Por que vale a pena:** no benchmark de Sequeda, Allemang & Jacob (data.world, arXiv 2311.07509, novembro de 2023), o GPT-4 com *zero-shot* acertou 16% das perguntas corporativas feitas direto sobre o banco SQL, e a acurácia "increases to 54% when questions are posed over a Knowledge Graph representation". Num trabalho posterior (arXiv 2405.11706), Allemang & Sequeda usaram a ontologia para verificar e reparar consultas e levaram a acurácia geral a cerca de 72% (72,55% no corpo do artigo), incluindo 8% de respostas "I don't know", o que deixa a taxa de erro em 20%. A documentação das suas bases vira justamente essa camada semântica.
+## 1. Resumo executivo
 
-## Key Findings
+Este relatório propõe um caminho de aprendizado e construção de um Knowledge Graph (KG) que organiza a documentação das tabelas da empresa. O percurso vai dos fundamentos teóricos até um sistema em produção na AWS e leva cerca de 19 a 27 semanas em tempo parcial (8 a 10 horas por semana).
 
-1. **Seu problema é metade "dados estruturados → grafo" e metade "texto → grafo".** Desde 2012 o W3C tem dois padrões para a primeira metade: o *Direct Mapping*, que converte o schema relacional em RDF automaticamente e sem controle sobre a forma do grafo, e o *R2RML*, uma linguagem de mapeamentos customizados escritos em Turtle.\[1\] Isso é regra, não NLP. Use LLM apenas na segunda metade.
-2. **Os LLMs extraem bem, mas só quando têm um schema.** O Neo4j LLM Knowledge Graph Builder, o LangChain `LLMGraphTransformer` e o LlamaIndex `PropertyGraphIndex` aceitam restringir os tipos de nós e de relações.\[2\] Sem essa restrição, cada documento gera rótulos diferentes para a mesma coisa ("Tabela", "Table", "DB_Table"), e o grafo deixa de ser navegável.\[3\]
-3. **O GraphRAG da Microsoft resolve outro problema.** Ele cria um grafo de entidades e pré-gera resumos de "comunidades" para responder perguntas globais sobre um corpus, como "quais são os temas principais?".\[4\] No seu caso, a maior parte das perguntas é precisa ("quais tabelas usam o CPF do cliente?"), e isso pede consultas Cypher/SPARQL sobre um grafo bem modelado. O GraphRAG é, no máximo, uma camada opcional.
-4. **Catálogos de metadados já são grafos.** O modelo do DataHub é descrito como um grafo de metadados: entidades são os nós, *aspects* são pedaços de metadado e *relationships* são arestas nomeadas.\[5\] Ele tem linhagem em nível de tabela e de coluna.\[6\] Estude esse modelo antes de desenhar a sua ontologia; ele pode até ser a fonte de ingestão.
-5. **Padrões de consulta estão convergindo.** Em 12 de abril de 2024 (o artigo do JTC 1 dá 11/04), a ISO publicou o GQL (ISO/IEC 39075:2024), inspirado no Cypher e desenvolvido pelo ISO/IEC JTC 1/SC 32/WG3, o mesmo grupo do SQL. Segundo o JTC 1, é "the first time in more than 35 years that ISO will be releasing a new database query language". O que você aprender de Cypher agora continua útil.
+A decisão central vem do fato de a documentação ser padronizada. Tabelas, colunas, de-para e tags podem ser extraídos por um parser determinístico, que é barato, auditável e não alucina. O LLM (Amazon Bedrock) fica restrito à seção de explicação de negócio, que é texto livre e da qual se extraem conceitos e regras.
 
-## Details
+O grafo fica no Amazon Neptune Database, modelado como property graph e consultado em openCypher. Uma ontologia em Turtle, versionada no Git, funciona como contrato. A validação acontece antes da carga, porque o Neptune não oferece SHACL nativo nem reasoner.
 
-### 1. Mapa de conhecimentos necessários
+A ordem das etapas foi pensada para gastar pouco. Tudo o que pode rodar localmente vem antes de provisionar o Neptune. Os 30 dias do free trial ficam reservados para o período mais prático (configuração da stack e projeto menor). Depois disso, o projeto passa para o modo Serverless com uma agenda de liga/desliga.
 
-| Área | O que aprender | Por que importa no seu caso |
+## 2. Contexto e premissas
+
+As documentações descrevem tabelas hospedadas na AWS e seguem um formato padronizado, com as seguintes seções:
+
+- explicação da funcionalidade de negócio;
+- de-para entre tabelas e colunas;
+- descrição das colunas;
+- tags;
+- outros metadados.
+
+O trabalho acontece em uma conta AWS corporativa. Há acesso a recursos para testes, mas com restrição de custo.
+
+Três pontos ainda estão em aberto e afetam o desenho do parser e da carga:
+
+- o formato e a localização das documentações (Markdown no Git, Word, Confluence ou S3);
+- se o de-para é tabular ou escrito em prosa;
+- o volume aproximado de tabelas documentadas.
+
+Este relatório assume um volume de centenas a poucos milhares de tabelas.
+
+## 3. Decisões de arquitetura
+
+| Decisão | Escolha | Justificativa |
 |---|---|---|
-| Fundamentos de KG | Entidade, relação, tripla (sujeito-predicado-objeto), grafo dirigido rotulado, grafo de propriedades, *named graphs*, raciocínio dedutivo vs. indutivo | Base conceitual para modelar "Tabela –[TEM_COLUNA]→ Coluna" |
-| Modelos de grafo | RDF (triplas + IRIs globais) vs. Property Graph (nós e arestas com propriedades) | Escolha da stack (seção 3) |
-| Ontologias e vocabulários | RDFS (classes, subclasses, domain/range), OWL (restrições, equivalências, propriedades inversas/funcionais), SKOS (glossários e taxonomias de termos de negócio), schema.org, DCAT 3 (catálogos e datasets), Dublin Core, PROV-O (linhagem) | Dá um "vocabulário controlado" para base, tabela, coluna, conceito de negócio e linhagem |
-| Mapeamento relacional → RDF | W3C Direct Mapping e R2RML; RML (extensão para CSV/JSON); ferramentas como Morph-KGC | Converter o catálogo do banco em grafo sem escrever código ad hoc |
-| Linguagens de consulta | Cypher (Neo4j), GQL (ISO), SPARQL 1.1 | Consultar e validar o grafo; Text-to-Cypher/SPARQL no chat |
-| Extração de informação | NER, extração de relações, *entity linking*, resolução de entidades (deduplicação), *chunking* | Tirar regras de negócio e conceitos de PDFs, wikis e Confluence |
-| LLMs para KG | Extração com schema, *structured output*, *prompting* com exemplos, custo e alucinação | Automatizar a parte textual |
-| GraphRAG | *Lexical graph* (Documento→Chunk) + *entity graph*; *retrievers* híbridos (vetor + grafo); resumos de comunidades | Camada de perguntas e respostas sobre o grafo |
-| Qualidade | SHACL (validação de shapes), restrições de unicidade no Neo4j, métricas de precisão e cobertura | Evitar um grafo "bonito mas errado" |
-| Catálogos de metadados | DataHub (entidades/aspects/relationships, linhagem), OpenMetadata, Amundsen | Reaproveitar modelo e conectores em vez de reinventar |
+| Modelo de grafo | Property graph com openCypher no Neptune Database | O ecossistema LLM/GraphRAG da AWS (LangChain, LlamaIndex, GraphRAG Toolkit) trabalha com openCypher. A curva de aprendizado é menor para quem vem de SQL, e o caminho até o Neptune Analytics é direto. No Neptune Database não é possível consultar o mesmo dado em RDF e em openCypher. |
+| Ontologia | Turtle + shapes SHACL como contrato externo | O Neptune não tem reasoner OWL nem SHACL nativo. O contrato gera os modelos de validação (Pydantic) e as regras de qualidade. |
+| Extração | Parser primeiro; LLM só na seção de negócio | Usar LLM no que já é estruturado custa mais e é menos confiável. |
+| Fonte de verdade técnica | AWS Glue Data Catalog | Traz tipos e colunas reais. A comparação com a documentação revela divergências. |
+| Identidade | `~id` determinístico em nós e arestas | É a única restrição de unicidade disponível no Neptune. Viabiliza cargas idempotentes. |
+| Capacidade | Free trial (db.t4g.medium) → Serverless com agenda de liga/desliga | O Serverless não escala a zero. O maior risco de custo é deixar recursos ociosos ligados. |
+| Acesso em desenvolvimento | Public endpoint + IAM auth | Dispensa VPN, bastion e NAT Gateway. Recurso disponível desde a engine 1.4.6.0, sem custo adicional. |
+| Busca vetorial | Adiada. Se for necessária, S3 Vectors antes do Neptune Analytics | O Analytics tem mínimo de US$ 0,48/h (cerca de US$ 350/mês ligado). |
+| Alternativa RDF | Reservada | Só entra se a organização exigir publicação em DCAT/SKOS ou federação SPARQL. |
 
-### 2. Lista curada de recursos
+## 4. Cronograma
 
-**Artigos e papers fundamentais**
-- Hogan et al., "Knowledge Graphs", *ACM Computing Surveys* 54(4), 2021. DOI 10.1145/3447772.\[7\] Versão arXiv (mais longa): https://arxiv.org/abs/2003.02320. \[8\] Este é o ponto de partida: modelos de dados, consulta, validação, raciocínio e extração.\[9\]
-- Pan et al., "Unifying Large Language Models and Knowledge Graphs: A Roadmap", arXiv 2306.08302 (https://arxiv.org/abs/2306.08302), publicado na *IEEE TKDE* 36 (DOI 10.1109/TKDE.2024.3352100, online em 25/01/2024). Organiza a área em três frameworks: "KG-enhanced LLMs", "LLM-augmented KGs" (que incluem a construção de KGs, o seu caso) e "Synergized LLMs + KGs".
-- Edge et al. (Microsoft), "From Local to Global: A Graph RAG Approach to Query-Focused Summarization", arXiv 2404.16130 (https://arxiv.org/abs/2404.16130). O paper do GraphRAG.\[4\]
-- Sequeda, Allemang & Jacob, "A Benchmark to Understand the Role of Knowledge Graphs on LLM's Accuracy for Question Answering on Enterprise SQL Databases", arXiv 2311.07509 (https://arxiv.org/abs/2311.07509), GRADES-NDA 2024.\[10\]\[11\] **O paper mais relevante para o seu caso:** o benchmark reúne "an enterprise SQL schema in the insurance domain, a range of enterprise queries encompassing reporting to metrics, and a contextual layer incorporating an ontology and mappings that define a knowledge graph" (OMG P&C Data Model).
-- Allemang & Sequeda, "Increasing the LLM Accuracy for Question Answering: Ontologies to the Rescue!", arXiv 2405.11706 (https://arxiv.org/html/2405.11706v1). Continuação do anterior, com verificação de consultas baseada na ontologia e reparo via LLM.\[12\]
-- W3C, "R2RML: RDB to RDF Mapping Language" e "A Direct Mapping of Relational Data to RDF", Recommendations de 2012.\[13\] Visão geral em https://www.w3.org/2001/sw/wiki/RDB2RDF. \[1\]
+| Etapa | Duração | Onde roda | Custo AWS | Marco |
+|---|---|---|---|---|
+| 0. Preparação e guarda-corpos | 1 sem. (em paralelo com A) | Console e reuniões | Zero | Inventário de fontes e alarme de billing |
+| A. Fundamentos | 2–3 sem. | Local e cursos | Zero | Glossário e grafo desenhado a partir de documentações reais |
+| B. Modelagem e contrato | 3–4 sem. | Local (Protégé, Git) | Zero | `ontologia.ttl`, `shapes.ttl`, `contrato_lpg.md`, competency questions |
+| C. Extração local | 3 sem. | Laptop + Bedrock | Só tokens | Extratores idempotentes e CSVs no formato openCypher |
+| D. Stack AWS | 1–2 sem. | Neptune (trial) | Coberto pelo trial | Cluster via IaC e primeiras consultas |
+| E. Projeto menor | 3 sem. | Neptune (trial) | Coberto pelo trial | KG com 20–30 tabelas, relatório de divergência e de custo |
+| F. Projeto final | 6–9 sem. | Arquitetura serverless | Neptune Serverless com agenda | Pipeline incremental, API de impacto e chat |
+| G. Qualidade | Contínua | CI | Desprezível | Métricas por versão |
+| **Total** | **~19–27 semanas** | | | |
 
-**Livros**
-- Hogan et al., *Knowledge Graphs* (Morgan & Claypool/Springer, 2021). **Gratuito em HTML: https://kgbook.org/**. \[14\]\[15\] Os exemplos em sintaxes concretas estão em https://github.com/Knowledge-Graphs-Book/examples. \[16\]
-- Barrasa & Webber, *Building Knowledge Graphs: A Practitioner's Guide* (O'Reilly, 2023). Prático e orientado a Neo4j: importação de dados estruturados e não estruturados, *dependency graphs*, chatbots.\[17\] A Neo4j já distribuiu o livro de graça em https://neo4j.com/knowledge-graphs-practitioners-guide/ (hoje a página indica a compra via O'Reilly).\[18\]
-- Kejriwal, Knoblock & Szekely, *Knowledge Graphs: Fundamentals, Techniques, and Applications* (MIT Press, 2021). Livro-texto rigoroso sobre construção (extração, resolução de entidades), *embeddings* e aplicações.\[19\]\[20\]
-- Allemang, Hendler & Gandon, *Semantic Web for the Working Ontologist*, 3ª ed. (ACM Books, 2020). O melhor livro para aprender a **modelar** com RDFS/OWL. Os datasets e queries do livro estão no data.world.\[21\]\[22\]
-- Em português: Isotani & Bittencourt, *Dados Abertos Conectados* (Novatec/Ceweb.br, 2015, CC BY-SA 4.0), gratuito em https://ceweb.br/publicacao/livro-dados-abertos/. \[23\]\[24\] Cobre Linked Data, RDF, ontologias/OWL 2 e aplicações semânticas.\[25\]
+## 5. Etapas detalhadas
 
-**Cursos**
-- DeepLearning.AI, "Knowledge Graphs for RAG" (com Neo4j, instrutor Andreas Kollegger): https://www.deeplearning.ai/courses/knowledge-graphs-rag. Curso curto e prático de Cypher, construção de KG a partir de documentos da SEC e QA com LangChain.\[26\]\[27\]
-- DeepLearning.AI, "Agentic Knowledge Graph Construction" (Neo4j + Google ADK): https://www.deeplearning.ai/courses/agentic-knowledge-graph-construction. Agentes que propõem o schema e constroem o grafo a partir de dados estruturados e não estruturados.\[28\]
-- Neo4j GraphAcademy, "Building Knowledge Graphs with LLMs": https://graphacademy.neo4j.com/courses/llm-knowledge-graph-construction. Gratuito, com instância Aura já provisionada. O próximo passo sugerido pela própria GraphAcademy é o curso de neo4j-graphrag para Python.\[29\]
-- openHPI, "Knowledge Graphs – Foundations and Applications" (Prof. Harald Sack): https://open.hpi.de/courses/knowledgegraphs2023. Gratuito e autodirigido. Cobre RDF, OWL, SPARQL, *embeddings* e aplicações; é a melhor base "semantic web" em formato MOOC.\[30\]
-- Stanford CS520, *Knowledge Graphs* (Vinay Chaudhri): https://web.stanford.edu/class/cs520 (edição 2021) e playlist de 2020 no YouTube. Seminário com palestras de indústria e academia; bom para visão de casos de uso.\[31\]\[32\]
-- Em português: Guia de Web Semântica do Ceweb.br (https://ceweb.br/guias/web-semantica/capitulo-1/), sobre RDF, RDFS, OWL, SPARQL, SKOS, Linked Data e o exemplo do Orçamento Federal como Linked Data.\[33\]
+### Etapa 0: Preparação e guarda-corpos de custo (1 semana)
 
-**Documentação oficial e tutoriais**
-- W3C: SHACL (https://www.w3.org/TR/shacl/, Recommendation de 2017); DCAT 3 (https://www.w3.org/TR/vocab-dcat-3/, W3C Recommendation de 22 de agosto de 2024, editada por Riccardo Albertoni, Simon J D Cox, Andrea Perego e outros, sucessora do DCAT 2 de 04/02/2020, que introduz `dcat:DatasetSeries` e versionamento); RDB2RDF (link acima).
-- Neo4j: LLM Knowledge Graph Builder (https://neo4j.com/labs/genai-ecosystem/llm-graph-builder/ e página de features); guia "Creating Knowledge Graphs from Unstructured Data" (https://neo4j.com/developer/genai-ecosystem/importing-graph-from-unstructured-data/); neo4j-graphrag-python, User Guide do KG Builder (https://neo4j.com/docs/neo4j-graphrag-python/current/user_guide_kg_builder.html), que traz o pipeline completo com loader, splitter, schema, extrator, *entity resolver*, *pruner* e *writer*; neosemantics/n10s para importar RDF e ontologias no Neo4j (https://neo4j.com/labs/neosemantics/, só em Neo4j self-hosted, não no Aura).\[34\]\[35\]\[36\]\[37\]
-- LangChain: `LLMGraphTransformer` no pacote `langchain-neo4j` (https://reference.langchain.com/python/langchain-neo4j/graph_transformers/llm/LLMGraphTransformer). \[2\]\[38\]
-- LlamaIndex: guia do Property Graph Index (https://developers.llamaindex.ai/python/framework/module_guides/indexing/lpg_index_guide/) e exemplo com schema predefinido (https://developers.llamaindex.ai/python/examples/property_graph/property_graph_advanced/). \[3\]\[39\]
-- Microsoft GraphRAG: implementação open source em https://aka.ms/graphrag. \[40\]
-- pySHACL (validador SHACL em Python, projeto RDFLib): https://github.com/RDFLib/pySHACL. \[41\]\[42\]
-- DataHub: modelo de metadados (https://docs.datahub.com/docs/metadata-modeling/metadata-model) e linhagem (https://docs.datahub.com/docs/features/feature-guides/lineage). \[43\]\[44\]
-- GQL: ISO/IEC 39075:2024 (https://www.iso.org/standard/76120.html) e resumo gratuito do JTC 1.\[45\]\[46\]
-- Ferramentas de apoio (sites oficiais conhecidos): Protégé (editor de ontologias, Stanford), rdflib (Python), Apache Jena/Fuseki (triplestore + SPARQL), GraphDB e Oxigraph.
+**Objetivo:** remover, antes de começar, os bloqueios que poderiam travar ou encarecer o projeto.
 
-### 3. Roadmap em etapas
+**Com o time de cloud, confirme:**
+- se a conta ainda é elegível ao free trial do Neptune (contas corporativas podem já tê-lo consumido);
+- se é possível usar uma conta sandbox dedicada;
+- se as políticas da organização (SCPs) permitem public endpoints do Neptune;
+- se o acesso aos modelos do Bedrock está habilitado na região.
 
-**Etapa A: Fundamentos teóricos (2–3 semanas)**
-- *Objetivo:* entender triplas, grafos de propriedades vs. RDF, ontologia vs. dados e o que é "conhecimento" num KG.
-- *Recursos:* kgbook.org, capítulos 1–3 (modelos de dados, schema, identidade, contexto); aulas iniciais do openHPI; Guia de Web Semântica do Ceweb.br.
-- *Entregável:* desenhar à mão (ou no arrows.app/draw.io) um grafo de 20 nós do seu próprio sistema: 2 bases, 5 tabelas, colunas e 3 conceitos de negócio.
+**Configure no primeiro dia:**
+- um alarme no AWS Budgets;
+- a tag de custo `projeto=kg-docs`.
 
-**Etapa B: Modelagem e ontologias (3–4 semanas)**
-- *Objetivo:* escrever uma ontologia mínima em Turtle e entender RDFS/OWL/SKOS/DCAT.
-- *Recursos:* *Semantic Web for the Working Ontologist* (capítulos de RDFS e OWL); Protégé; especificação DCAT 3; Direct Mapping e R2RML.
-- *Prática:* modelar classes como `:Sistema`, `:BaseDeDados`, `:Schema`, `:Tabela`, `:Coluna`, `:ConceitoDeNegocio` (use `skos:Concept`), `:RegraDeNegocio`, `:Documento` e `:Processo/ETL`, e propriedades como `:pertenceA`, `:temColuna`, `:referencia` (FK), `:derivaDe` (linhagem, alinhável a `prov:wasDerivedFrom`), `:descreve`, `:representaConceito` e `:governadaPor`. Reutilize `dcat:Dataset` e `dct:description` sempre que der; não reinvente.
-- *Entregável:* `ontologia.ttl` com cerca de 10 classes e 15 propriedades, aberta no Protégé sem erros, e 5 *competency questions* escritas, isto é, as perguntas que o grafo precisa responder. Exemplo: "Quais colunas representam o conceito 'Cliente' em todas as bases?"
+**Faça o inventário das fontes:** separe de 20 a 30 documentações reais de um mesmo domínio e registre onde ficam, em que formato estão, se o de-para é tabular e se as tags seguem uma lista controlada.
 
-**Etapa C: Ferramentas e stack (2–3 semanas)**
-- *Objetivo:* dominar o básico de Cypher e de SPARQL e escolher a stack.
-- *Recursos:* Neo4j GraphAcademy, curso DeepLearning.AI "Knowledge Graphs for RAG", tutoriais de rdflib/Jena.
+**Verifique catálogos existentes:** SageMaker Catalog/DataZone, DataHub ou apenas o Glue Data Catalog. Se já houver um catálogo com linhagem, o KG deve estendê-lo, e não competir com ele.
 
-| Critério | RDF / triplestore (rdflib, Jena/Fuseki, GraphDB) | Property graph (Neo4j) |
+**Entregável:** planilha de inventário com as respostas acima.
+**Custo:** zero.
+
+### Etapa A: Fundamentos (2–3 semanas)
+
+**Objetivo:** entender os conceitos que sustentam o resto do projeto:
+- o que é um KG;
+- triplas, grafos dirigidos rotulados e grafos de propriedades;
+- a diferença entre ontologia e dados;
+- as diferenças entre RDF e LPG;
+- a diferença entre os dois produtos Neptune (Database e Analytics).
+
+**Atividades:**
+- ler os capítulos 1 a 3 do livro gratuito de Hogan et al.;
+- assistir às aulas iniciais do openHPI;
+- consultar o Guia de Web Semântica do Ceweb.br como apoio em português;
+- fazer o curso gratuito de introdução ao Neptune no Skill Builder;
+- aprender o básico de Cypher no curso curto da DeepLearning.AI, que fornece o ambiente. O conteúdo se transfere quase todo para o openCypher do Neptune.
+
+**Entregáveis:**
+- glossário de termos;
+- resumo de uma página comparando RDF com LPG e Neptune Database com Neptune Analytics;
+- grafo desenhado à mão a partir de 3 a 5 documentações reais, com tabelas, colunas, de-para, tags e alguns conceitos de negócio.
+
+**Custo:** zero.
+
+### Etapa B: Modelagem e contrato (3–4 semanas)
+
+**Objetivo:** definir o contrato do grafo. É a etapa que mais evita retrabalho, porque impede que o LLM invente rótulos e que surjam duplicatas.
+
+**Atividades:**
+- estudar RDFS e OWL em *Semantic Web for the Working Ontologist*;
+- modelar a ontologia no Protégé;
+- usar SKOS para tags e conceitos de negócio;
+- usar PROV-O para alinhar o de-para à noção de derivação (`prov:wasDerivedFrom`);
+- mapear cada seção da documentação para elementos do grafo (seção 6.1);
+- definir a política de IDs (seção 6.2);
+- escrever as competency questions em openCypher (seção 6.3).
+
+**Entregáveis:**
+- `ontologia.ttl`, com cerca de 10 classes e 15 propriedades;
+- `shapes.ttl`;
+- `contrato_lpg.md`, com rótulos, propriedades e formato de cada `~id`;
+- de 15 a 25 competency questions.
+
+**Custo:** zero.
+
+### Etapa C: Extração local (3 semanas)
+
+**Objetivo:** transformar as documentações em arquivos prontos para carga, sem nenhum banco provisionado.
+
+**Atividades:**
+1. **Parser.** Converte cada documentação em um JSON intermediário, validado por modelos Pydantic derivados do contrato. Documentações que não passam na validação vão para uma lista de "fora do padrão", que por si só já é um produto útil para a governança.
+2. **Extração com LLM.** Só na seção de negócio: Bedrock com saída estruturada, restrita aos tipos do contrato. Cada fato extraído guarda fonte, trecho de evidência, modelo e confiança.
+3. **Controle de custo do Bedrock.** Usar um modelo menor para extração e guardar o hash de cada documento para nunca reprocessar o que não mudou.
+4. **Cruzamento com o Glue.** Ler o Glue Data Catalog (`GetTables`) e comparar com as documentações.
+5. **Geração dos CSVs.** Arquivos `nodes_*.csv` e `edges_*.csv` no formato openCypher do bulk loader, com IDs de aresta explícitos.
+
+**Entregáveis:**
+- extratores idempotentes;
+- CSVs gerados;
+- amostra de 50 fatos extraídos pelo LLM, rotulados manualmente, para medir precisão.
+
+**Custo:** apenas tokens do Bedrock, em volume baixo.
+
+### Etapa D: Stack AWS (1–2 semanas, início do free trial)
+
+**Objetivo:** provisionar e dominar o ambiente Neptune.
+
+**Atividades:**
+1. **Infraestrutura como código.** Criar o cluster com CDK ou Terraform desde o primeiro dia: db.t4g.medium no trial, instância única, sem réplicas. Testar o comando de destruição do ambiente antes de seguir.
+2. **Acesso.** Habilitar IAM auth e o public endpoint, apenas em desenvolvimento.
+3. **Ferramentas locais.** Rodar o graph-notebook e o Graph Explorer na própria máquina, conectados ao public endpoint. O Neptune Workbench é uma instância de notebook cobrada à parte e pode ser dispensado.
+4. **Prática.** Fazer o workshop "Build Your First Graph Application with Amazon Neptune".
+
+**Entregáveis:**
+- cluster provisionado via IaC;
+- consultas `%%oc` funcionando;
+- alarme de billing ativo.
+
+**Custo:** coberto pelo trial (750 h de db.t4g.medium em 30 dias).
+
+### Etapa E: Projeto menor (3 semanas, ainda no trial)
+
+**Objetivo:** construir um KG completo em pequena escala e consolidar o aprendizado.
+
+**Base de dados:** as 20 a 30 documentações reais do inventário. Se houver restrição de confidencialidade, uma alternativa é escrever documentações no padrão da empresa para o Northwind ou o Chinook.
+
+**Atividades:**
+1. **Carga em lote.** Subir os CSVs no S3 e executar o bulk loader com `format=opencypher`, `userProvidedEdgeIds=TRUE` e `mode=AUTO`. O loader exige um VPC endpoint de S3 do tipo gateway, que não tem custo.
+2. **Carga incremental.** Praticar também a carga via `MERGE` por `~id` com `UNWIND $rows`, usando o cliente `neptunedata` do boto3. É o método que será usado no incremental do projeto final.
+3. **Consultas.** Responder às competency questions e visualizar os resultados no Graph Explorer.
+4. **Validação.** Duas frentes complementares:
+   - consultas de violação em openCypher, como coluna sem tabela, de-para apontando para coluna inexistente ou tag fora do vocabulário;
+   - pySHACL sobre um export do subgrafo.
+5. **Relatórios.** Produzir o relatório de divergência entre documentação e Glue e registrar o custo real no Cost Explorer.
+
+**Variante opcional (1 semana):** carregar o mesmo conteúdo como RDF e responder às mesmas perguntas em SPARQL. É a forma mais barata de confirmar a escolha do modelo com evidência própria.
+
+**Entregáveis:**
+- KG navegável;
+- 15 perguntas respondidas;
+- relatório de divergência;
+- relatório de custo.
+
+**Custo:** coberto pelo trial.
+
+### Etapa F: Projeto final (6–9 semanas)
+
+**Objetivo:** colocar em produção um pipeline incremental, uma API de impacto e linhagem e um chat sobre o KG. A arquitetura está na seção 7.
+
+**Princípios:**
+- **Começar simples.** Um script agendado resolve antes de existir Step Functions.
+- **Perguntas frequentes em templates.** As consultas de impacto e de-para usam templates parametrizados. O Text-to-openCypher fica para as perguntas abertas, sempre com role IAM somente de leitura e validação da query gerada (`LIMIT`, timeout, proibição de mutações).
+- **Busca vetorial só com necessidade comprovada.** Ela entra apenas se perguntas do tipo "qual tabela guarda informação sobre X?" não forem bem atendidas por conceitos e tags. Nesse caso, a opção mais barata é guardar embeddings das descrições no S3 Vectors, suportado pelo GraphRAG Toolkit. O Neptune Analytics só se justifica quando é preciso combinar vetor e grafo na mesma consulta ou usar algoritmos de grafo.
+- **Evitar o Bedrock Knowledge Bases GraphRAG neste caso.** O grafo que ele cria não segue a ontologia e depende do Analytics.
+- **Fechar o ciclo (extensão possível).** As descrições validadas no KG podem ser devolvidas ao Glue Data Catalog.
+
+**Entregáveis:**
+- pipeline incremental em produção;
+- API de impacto e linhagem;
+- chat com Text-to-openCypher;
+- documentação operacional.
+
+**Custo:** Neptune Serverless com agenda de liga/desliga (seção 8). Lambda, Step Functions, API Gateway e S3 têm custo irrisório nesse volume.
+
+### Etapa G: Qualidade (contínua)
+
+**Objetivo:** medir continuamente se o grafo e o chat melhoram ou pioram a cada mudança.
+
+**Atividades:**
+- manter um conjunto fixo de 20 a 30 perguntas reais com resposta esperada, no estilo do benchmark de Sequeda, Allemang e Jacob;
+- executar esse conjunto no CI a cada mudança de ontologia, prompt ou modelo;
+- acompanhar as métricas da seção 10.
+
+**Custo:** desprezível.
+
+## 6. Modelo de dados
+
+### 6.1 Mapeamento da documentação para o grafo
+
+| Seção da documentação | Elemento no grafo | Método de extração |
 |---|---|---|
-| Padrões e interoperabilidade | Forte: IRIs globais, DCAT/SKOS/PROV prontos, R2RML nativo | Proprietário (Cypher), convergindo para o GQL ISO |
-| Validação formal | SHACL nativo, raciocínio OWL/RDFS | Constraints de unicidade/existência; SHACL só via n10s |
-| Curva de aprendizado | Mais íngreme (IRIs, namespaces, OWL) | Mais suave para desenvolvedores; Cypher é intuitivo |
-| Ecossistema LLM/GraphRAG | Menor (Text-to-SPARQL existe, mas é menos maduro) | Muito maduro: LangChain, LlamaIndex, neo4j-graphrag, LLM Graph Builder |
-| Propriedades em arestas | Exige reificação ou RDF-star | Nativo (ex.: `confidence`, `fonte` na aresta) |
-| Visualização/exploração | Ferramentas variadas | Neo4j Browser/Bloom prontos |
-| Melhor quando… | Integração entre organizações, dados abertos, governança formal | Produto interno, chat/GraphRAG, time de engenharia |
+| Identificação da tabela | Nó `Tabela`, ligado por `PERTENCE_A` a `BaseDeDados`, que por sua vez pertence a `Sistema` | Parser |
+| Funcionalidade de negócio | O texto vira propriedade da `Tabela`. Os nós `ConceitoDeNegocio` e `RegraDeNegocio` são ligados por `REPRESENTA` e `GOVERNA`, com trecho de evidência | Parser guarda o texto; Bedrock extrai conceitos e regras |
+| De-para | Aresta `DERIVA_DE` (da coluna de destino para a de origem) com a propriedade `transformacao`, mais uma aresta agregada entre tabelas. Se um destino tiver várias origens com lógica complexa, usa-se um nó `Mapeamento` | Parser, se tabular; LLM só se estiver em prosa |
+| Descrição das colunas | Nós `Coluna` com tipo e descrição, ligados por `TEM_COLUNA` | Parser |
+| Tags | Nós `Tag` ligados por `TEM_TAG`, organizados como vocabulário controlado em SKOS | Parser + normalização contra a lista oficial |
+| O próprio documento | Nó `Documento` (caminho, hash, versão, data) ligado por `DESCREVE` à `Tabela` | Parser |
+| Glue Data Catalog | Propriedades técnicas reais e a marca `existe_no_catalogo` | Leitura via API |
 
-- *Recomendação:* para um desenvolvedor iniciante com meta de chat e exploração, use **Neo4j como banco operacional e a ontologia em Turtle como contrato**, versionada no Git e importável via n10s se precisar. Adote a abordagem RDF pura se o KG tiver de ser publicado ou integrado a catálogos de dados abertos (DCAT) ou se validação formal for requisito de governança.
+Tags são modeladas como nós, e não como propriedades, porque o grafo será navegado e filtrado por elas. Toda aresta inferida no ETL recebe `origem='inferido'`, e toda aresta extraída por LLM recebe `fonte` e `confianca`.
 
-**Etapa D: Extração de conhecimento de documentos (3–4 semanas)**
-- *Objetivo:* comparar as três abordagens e saber quando usar cada uma.
+### 6.2 Política de IDs
 
-| Abordagem | Quando usar | Exemplos no seu caso | Riscos |
-|---|---|---|---|
-| Regras/parsing estruturado | Fonte tem estrutura (DDL, information_schema, XLSX de dicionário, YAML do dbt) | Tabelas, colunas, tipos, PK/FK, *nullability*, descrições por coluna | Baixo; é determinístico e auditável |
-| NLP clássico (spaCy, regex, *matching* por dicionário) | Menções a nomes técnicos conhecidos em texto | Achar "TB_CLIENTE.CPF" citado num PDF de regras | Não entende paráfrases |
-| LLM com schema | Texto livre com semântica | "O status 3 indica contrato cancelado por inadimplência" → `(:RegraDeNegocio)-[:GOVERNA]->(:Coluna {nome:'status'})` | Alucinação, custo, inconsistência de rótulos |
+| Entidade | Formato do `~id` |
+|---|---|
+| Sistema | `sis:{sistema}` |
+| BaseDeDados | `db:{sistema}.{base}` |
+| Tabela | `tab:{base}.{tabela}` |
+| Coluna | `col:{base}.{tabela}.{coluna}` |
+| Tag | `tag:{tag_normalizada}` |
+| ConceitoDeNegocio | `con:{conceito_normalizado}` |
+| Documento | `doc:{caminho}` (hash como propriedade) |
+| Arestas | `{tipo}:{id_origem}->{id_destino}` |
 
-- *Prática:* rodar o mesmo documento no Neo4j LLM Graph Builder (visual), depois no `LLMGraphTransformer` com `allowed_nodes`/`allowed_relationships`, depois no `SchemaLLMPathExtractor` com `strict=True`, e comparar os resultados.
-- *Recursos:* guia Neo4j "Creating Knowledge Graphs from Unstructured Data"; docs do LlamaIndex; curso "Agentic Knowledge Graph Construction"; capítulos de extração do livro de Kejriwal et al.
+A ID canônica vem sempre da documentação ou do Glue, nunca do LLM.
 
-**Etapa E: Projeto menor para consolidar (3–4 semanas)**
+### 6.3 Competency questions (exemplos)
 
-Três opções, em ordem crescente de dificuldade:
+| Pergunta | Uso |
+|---|---|
+| Quais tabelas têm a tag X? | Descoberta |
+| De quais colunas de origem deriva a coluna Y? | Linhagem |
+| Se eu alterar a coluna Z, quais tabelas downstream são afetadas? | Análise de impacto |
+| Quais tabelas tratam do conceito "contrato"? | Busca semântica |
+| Quais colunas documentadas não existem no Glue? | Qualidade da documentação |
+| Quais tabelas do Glue não têm documentação? | Cobertura |
+| Quais regras de negócio governam a tabela W, e de que documento vieram? | Governança e proveniência |
 
-1. **"Catálogo em grafo" do Chinook ou Northwind** (recomendado para começar).
-   - Fontes: Chinook em https://github.com/lerocha/chinook-database (scripts para SQLite, PostgreSQL, MySQL e outros); Northwind no repositório oficial da Microsoft em https://github.com/microsoft/sql-server-samples/tree/master/samples/databases/northwind-pubs. Sakila tem documentação oficial detalhada em https://dev.mysql.com/doc/sakila/en/, útil como "documentação textual" das tabelas.\[47\]\[48\]\[49\]
-   - Passos: (i) script Python que lê o `information_schema` e cria `(:Tabela)-[:TEM_COLUNA]->(:Coluna)` e `(:Coluna)-[:REFERENCIA]->(:Coluna)`; (ii) escrever à mão um "documento de regras de negócio" de 2 páginas (ex.: "uma fatura só é emitida se o cliente tiver e-mail") e extrair com LLM restrito ao schema; (iii) ligar as regras às colunas; (iv) responder às 5 *competency questions* em Cypher.
-   - Variante RDF: gerar o Direct Mapping do mesmo banco e validar com pySHACL.
-2. **KG de um dicionário de dados público brasileiro.** Os microdados do Censo Escolar e do ENEM (INEP) trazem dicionário de dados em XLSX junto com os CSVs; o DATASUS publica documentação em PDF; o Portal da Transparência tem dicionários por tema; a Base dos Dados expõe descrições de colunas no BigQuery.\[50\]\[51\]\[52\]\[53\]\[54\] É um bom exercício de "planilha → grafo" e de resolução de entidades: a mesma variável (ex.: código de município IBGE) aparece em bases diferentes.
-3. **Juntar os dois:** ligar o conceito `:Municipio` entre o Censo Escolar e o SIH/DATASUS via SKOS (`skos:exactMatch`), simulando o problema real de integração entre bases.
-
-- *Entregável:* repositório com ontologia, ETL, 10 consultas documentadas e um relatório curto de qualidade (seção 3G).
-
-**Etapa F: Projeto final: arquitetura sugerida (8–12 semanas)**
+## 7. Arquitetura do projeto final
 
 ```
-[Fontes]
- ├─ Catálogo dos bancos (information_schema, DDL, dbt manifest, DataHub/OpenMetadata API)
- ├─ Dicionários de dados (XLSX/CSV)
- └─ Documentos (PDF, Confluence, Word, wikis, READMEs)
-        │
-[1. Ingestão]  loaders + normalização + hash/versão de cada documento
-        │
-[2. Extração]
- ├─ 2a Determinística: parser de schema/dicionário → Sistema, Base, Schema, Tabela, Coluna, PK/FK
- └─ 2b LLM com schema fixo: RegraDeNegocio, ConceitoDeNegocio, sinônimos, DESCREVE, GOVERNA
-        │   (cada fato guarda: fonte, chunk, trecho, modelo, confiança, data)
-[3. Resolução de entidades]
-     chaves canônicas (sistema.base.schema.tabela.coluna) + fuzzy/embeddings p/ texto
-     + fila de revisão humana p/ casos ambíguos
-        │
-[4. Ontologia/contrato]  ontologia.ttl versionada + constraints Neo4j (ou shapes SHACL)
-        │
-[5. Carga]  MERGE idempotente no Neo4j (ou triplestore); lexical graph Documento→Chunk
-        │
-[6. Validação]  SHACL/queries de teste: toda Coluna pertence a 1 Tabela; toda FK aponta p/ coluna existente;
-                toda Regra tem fonte; órfãos, duplicatas, ciclos de linhagem indevidos
-        │
-[7. Consumo]
- ├─ Cypher/SPARQL + visualização (Bloom/Browser)
- ├─ API (impacto de mudança: "se eu alterar esta coluna, o que quebra?")
- └─ Chat/GraphRAG: Text-to-Cypher + retriever híbrido (vetor nos chunks + expansão no grafo)
+Documentações (S3/Git/Confluence) + Glue Data Catalog
+   │ (evento de alteração no S3 via EventBridge)
+   ▼
+Step Functions
+   ├─ Lambda: parser + hash (pula documentos inalterados)
+   ├─ Lambda: Bedrock apenas na seção de negócio (saída estruturada)
+   ├─ Lambda: resolução de entidades (conceitos/tags duplicados → fila de revisão humana)
+   ├─ Lambda: validação contra o contrato → falhas para S3 quarantine/ + SNS
+   └─ Carga: MERGE por ~id (incremental) ou bulk loader (recargas completas)
+   ▼
+Neptune Database Serverless (openCypher, IAM auth, KMS, subnets privadas em produção)
+   ▼
+API Gateway
+   ├─ Lambda: consultas parametrizadas (impacto, linhagem, tag, conceito)
+   └─ Lambda chat: Bedrock + Text-to-openCypher, role IAM somente leitura,
+      validação da query gerada
 ```
 
-- *Principais relações:* `PERTENCE_A` (Coluna→Tabela→Schema→Base→Sistema), `REFERENCIA` (FK), `DERIVA_DE` (linhagem de ETL/views), `DESCREVE` (Documento/Chunk→qualquer entidade), `REPRESENTA` (Coluna→ConceitoDeNegocio), `GOVERNA` (Regra→Coluna/Tabela), `SINONIMO_DE`, `MESMO_QUE` (entre bases).
-- *Decisões-chave:* (i) a ID canônica vem do catálogo, nunca do LLM; (ii) toda aresta extraída por LLM leva `fonte` e `confianca`; (iii) a linhagem vem de parsing de SQL ou do DataHub, não de texto; (iv) o GraphRAG estilo Microsoft (resumos de comunidades) só se justifica se houver perguntas globais sobre um corpus grande de documentos.
-- *Alternativa "comprar vs. construir":* se a organização já usa DataHub ou OpenMetadata, ingira o grafo de metadados deles (entidades, linhagem, glossário) e acrescente só a camada de regras de negócio extraídas de documentos. Isso economiza meses.
+**Segurança:**
+- public endpoint apenas em desenvolvimento;
+- em produção, Neptune em subnets privadas;
+- políticas IAM separadas para leitura e escrita;
+- criptografia KMS em repouso e TLS em trânsito.
 
-**Etapa G: Boas práticas, armadilhas e avaliação de qualidade (contínua)**
+**Observabilidade:**
+- métricas do Neptune no CloudWatch;
+- X-Ray nas Lambdas;
+- taxa de rejeição do contrato;
+- custo de tokens do Bedrock por documento.
 
-Boas práticas:
-- Comece pelas *competency questions*; o schema existe para respondê-las.
-- Use uma ontologia pequena e estável. Evolua por versão, sem "rótulos livres" do LLM.
-- Garanta proveniência em tudo: sem fonte, não entra.
-- Faça cargas idempotentes (`MERGE` por chave canônica) e reprocessamento incremental por hash de documento.
-- Deixe um humano no circuito para a resolução de entidades e para regras de baixa confiança.
+**CI/CD:** IaC para todo o ambiente e testes de contrato sobre fixtures a cada mudança na ontologia ou nos prompts.
 
-Armadilhas comuns:
-- Deixar o LLM inventar o schema, o que gera explosão de rótulos e duplicatas.
-- Usar LLM para extrair o que já está estruturado (FKs, tipos): fica mais caro e menos confiável.
-- Confundir "grafo de documentos" (chunks) com "grafo de conhecimento" (entidades do domínio).
-- Modelar tudo como nó, ou tudo como propriedade. Regra prática: se você vai navegar ou consultar pela coisa, ela é nó.
-- Documentação desatualizada: o KG herda os erros. Marque `data_documento` e compare com o catálogo real para achar divergências. Isso por si só já é um produto valioso.
+## 8. Gestão de custos
 
-Como avaliar:
-- *Precisão da extração:* amostre de 50 a 100 triplas extraídas por LLM e rotule manualmente como corretas ou incorretas; meça precisão por tipo de relação.
-- *Cobertura:* percentual de tabelas e colunas do catálogo real presentes no KG e percentual de colunas com descrição ou conceito ligado.
-- *Consistência:* número de violações SHACL ou de constraints, nós órfãos, entidades duplicadas pós-resolução.
-- *Utilidade:* um conjunto fixo de 20 a 30 perguntas reais com resposta esperada (como no benchmark de Sequeda et al.) e acurácia do chat/Text-to-Cypher medida a cada versão.
-
-### 4. Cronograma consolidado (tempo parcial, cerca de 8–10 h/semana)
-
-| Etapa | Duração | Marco |
+| Recurso | Custo de referência | Estratégia |
 |---|---|---|
-| A. Fundamentos | 2–3 sem. | Grafo desenhado do seu sistema |
-| B. Modelagem/ontologias | 3–4 sem. | `ontologia.ttl` + competency questions |
-| C. Stack | 2–3 sem. | Cypher/SPARQL básicos; decisão de stack |
-| D. Extração | 3–4 sem. | Comparativo regras vs. NLP vs. LLM |
-| E. Projeto menor | 3–4 sem. | KG do Chinook/Northwind ou do dicionário do INEP |
-| F. Projeto final | 8–12 sem. | MVP com 1 sistema real + chat |
-| G. Qualidade | contínua | Relatório de métricas por versão |
-| **Total** | **~21–30 semanas** | |
+| Neptune (free trial) | 750 h de db.t3.medium ou db.t4g.medium em 30 dias | Ativar só na Etapa D e concentrar D e E nessa janela |
+| Neptune Serverless | ~US$ 0,1098/NCU-hora; 1 NCU ligado 24×7 ≈ US$ 80/mês (preço de terceiros, conferir na calculadora oficial) | Mínimo de 1 NCU e máximo baixo, com o cluster parado fora do horário de uso. Ligado ~170 h/mês, a computação fica perto de US$ 19 |
+| Cluster parado | Apenas armazenamento e backup | O cluster religa sozinho após 7 dias. Automatizar a nova parada com EventBridge Scheduler + Lambda |
+| db.t4g.medium on-demand | ~US$ 0,093/h (≈ US$ 68/mês), fonte de terceiros | Alternativa ao Serverless para uso contínuo e previsível |
+| Neptune Analytics | US$ 0,03 por m-NCU-hora; mínimo de 16 m-NCU = US$ 0,48/h; parado paga 10% | Só no projeto final e com caso real; parar sempre após o uso |
+| Neptune Workbench | Instância de notebook cobrada à parte | Rodar graph-notebook e Graph Explorer localmente |
+| Rede | NAT Gateway e endpoints de interface são cobrados por hora; tráfego entre AZs também | Public endpoint em dev; endpoint gateway de S3 (gratuito); uma única AZ em dev |
+| Bedrock | Por token | LLM apenas na seção de negócio, modelo menor e cache por hash |
+| Lambda, Step Functions, API Gateway, S3 | Irrisório nesse volume | Nenhuma ação necessária |
 
-## Recommendations
+O maior risco de custo não é o volume de dados, e sim esquecer recursos ligados. IaC com destruição testada, tags de custo e alarme de billing cobrem quase todos os casos. Os preços de Serverless e de instâncias vêm de fontes de terceiros citadas nos documentos de referência e devem ser confirmados no AWS Pricing Calculator.
 
-1. **Esta semana:** leia kgbook.org, capítulos 1–2, e faça o curso "Knowledge Graphs for RAG" (poucas horas). Escreva as 5–10 perguntas que o seu KG deve responder.
-2. **Não comece por LLM.** O primeiro grafo deve sair 100% do catálogo do banco. Isso já entrega valor (navegação, análise de impacto) e cria a espinha dorsal para ancorar o que o LLM extrair.
-3. **Stack padrão:** Python + Neo4j (Docker local) + `neo4j-graphrag` ou `LLMGraphTransformer` com schema restrito + ontologia em Turtle no Git. Reavalie RDF se aparecer requisito de interoperabilidade (DCAT) ou de validação formal.
-4. **Faça o projeto Chinook/Northwind antes de tocar nos dados reais**, e depois repita com um dicionário do INEP para treinar resolução de entidades.
-5. **Verifique se sua empresa já tem DataHub ou OpenMetadata.** Se tiver, o KG deve estender esse grafo, não competir com ele.
-6. **Meça desde o dia 1**, com um conjunto fixo de perguntas e amostragem de triplas. Sem isso, não dá para saber se uma mudança de prompt ou de modelo melhorou ou piorou o grafo.
+## 9. Riscos e mitigações
 
-## Caveats
+| Risco | Mitigação |
+|---|---|
+| Nós duplicados por falta de constraints | `~id` determinístico em tudo. Uma propriedade `id` comum não garante unicidade |
+| LLM inventando rótulos ou schema | Saída estruturada restrita ao contrato; LLM limitado à seção de negócio |
+| Documentação desatualizada contaminando o KG | Cruzamento com o Glue e relatório de divergência como produto |
+| Carga com falha impossível de retomar | IDs de aresta explícitos no bulk loader (`userProvidedEdgeIds=TRUE`) |
+| `LOAD_DATA_DEADLOCK` no bulk loader | Evitar `parallelism` alto em cargas openCypher |
+| Resultados não determinísticos | Não misturar escritas em Gremlin e openCypher no mesmo grafo |
+| Consultas de linhagem limitadas | Caminhos de tamanho variável só aceitam filtros de igualdade com constantes; materializar o fechamento transitivo de `DERIVA_DE` no ETL quando necessário |
+| Chat gerando mutações | Role IAM somente leitura e validação da query gerada |
+| Timeout ao conectar de fora da VPC | Public endpoint em dev; em produção, executar dentro da VPC |
+| Divergências entre Cypher do Neo4j e openCypher do Neptune | Não há APOC, `id()` retorna string e não há `MANDATORY MATCH`; validar sempre no Neptune real |
+| Um grafo por cluster | Separar dev e prod em clusters distintos |
 
-- Os números de 16% → 54% (e cerca de 72% no trabalho seguinte: o resumo diz 72%, o corpo do artigo 72,55%, e o valor inclui 8% de respostas "I don't know") de Sequeda et al. vêm de **um único benchmark** (domínio de seguros, GPT-4, *zero-shot*), produzido por autores ligados à data.world, empresa que vende soluções de KG.\[22\] São evidência forte de direção, não uma garantia de ganho no seu sistema.
-- As ferramentas LLM (LangChain, LlamaIndex, LLM Graph Builder, GraphRAG) mudam rápido. O `LLMGraphTransformer`, por exemplo, migrou de `langchain_experimental` para o pacote `langchain-neo4j`.\[2\]\[38\] Confira sempre a versão da documentação.
-- O neosemantics (n10s) é um projeto Neo4j Labs, sem o suporte oficial do produto, e não roda no Neo4j Aura. Há relatos de incompatibilidade entre versões; use a release correspondente à sua versão do Neo4j.\[34\]\[55\]
-- Os sites oficiais de OpenMetadata, Amundsen, Protégé, rdflib e Apache Jena são amplamente conhecidos, mas não foram verificados individualmente nesta pesquisa. Os links de dicionários do DATASUS e do Portal da Transparência também foram confirmados apenas parcialmente (páginas dinâmicas); o formato dos dicionários do DATASUS (PDF) vem de fontes secundárias.
-- As durações do roadmap são estimativas para dedicação parcial de um engenheiro com experiência em SQL e Python. Quem já conhece grafos pode comprimir as etapas A–C pela metade.
+## 10. Métricas de sucesso
 
-## Fontes
+| Métrica | Como medir |
+|---|---|
+| Precisão da extração por LLM | Amostra de 50 a 100 fatos rotulados manualmente, por tipo de relação |
+| Cobertura | Percentual de tabelas do Glue com documentação; percentual de colunas com descrição e conceito ligados |
+| Conformidade das documentações | Percentual de documentos aprovados pelo parser sem quarentena |
+| Consistência | Número de violações do contrato, nós órfãos e duplicatas após a resolução de entidades |
+| Acurácia do chat | Acertos no conjunto fixo de 20 a 30 perguntas, medidos a cada versão |
+| Custo | Custo mensal do Neptune e custo de tokens por documento, acompanhados no Cost Explorer |
 
-1. [RDB2RDF - Semantic Web Standards](https://www.w3.org/2001/sw/wiki/RDB2RDF)
-2. [LLMGraphTransformer | langchain\_neo4j | LangChain Reference](https://reference.langchain.com/python/langchain-neo4j/graph_transformers/llm/LLMGraphTransformer)
-3. [Property Graph Construction with Predefined Schemas | LlamaIndex OSS Documentation](https://developers.llamaindex.ai/python/examples/property_graph/property_graph_advanced/)
-4. [\[2404.16130\] From Local to Global: A Graph RAG Approach to Query-Focused Summarization](https://arxiv.org/abs/2404.16130)
-5. [Datahub — An introduction. Most trusted open-source data catalog | by Amit Singh Rathore | Dev Genius](https://blog.devgenius.io/datahub-an-introduction-a418d442383c?gi=cb0846ee61e2)
-6. [DataHub for Data Lineage - Features, Limitations, & Alternatives | Collate Learning Center](https://www.getcollate.io/learning-center/datahub-lineage-overview)
-7. [(PDF) Knowledge Graphs - ResearchGate](https://www.researchgate.net/publication/352956862_Knowledge_Graphs)
-8. [\- From: Antoine Zimmermann \<antoine.zimmermann@emse.fr\>](https://lists.w3.org/Archives/Public/semantic-web/2021Nov/0039.html)
-9. [Knowledge graphs - Rutgers, The State University of New Jersey](https://www.researchwithrutgers.com/en/publications/knowledge-graphs/)
-10. [\[2311.07509\] A Benchmark to Understand the Role of Knowledge Graphs on Large Language Model's Accuracy for Question Answering on Enterprise SQL Databases](https://arxiv.org/abs/2311.07509)
-11. [A Benchmark to Understand the Role of Knowledge Graphs on Large Language Model's Accuracy for Question Answering on Enterprise SQL Databases | Proceedings of the 7th Joint Workshop on Graph Data Management Experiences & Systems (GRADES) and Network Data Analytics (NDA)](https://dl.acm.org/doi/10.1145/3661304.3661901)
-12. [arxiv.org](https://arxiv.org/html/2405.11706v1)
-13. [RDB to RDF Mapping Language (R2RML) and A Direct Mapping of Relational Data to RDF are W3C Recommendations](https://www.w3.org/blog/2012/rdb-to-rdf-mapping-language-r2rml-and-a-direct-mapping-of-relational-data-to-rdf-are-w3c-recommendations)
-14. [New M&C Book: "Knowledge Graphs" (free HTML version at kgbook.org)](https://groups.google.com/g/ml-news/c/q2RF6ojXFos)
-15. [Knowledge Graphs](https://kgbook.org/)
-16. [GitHub - Knowledge-Graphs-Book/examples: Examples from knowledge graphs tutorial paper · GitHub](https://github.com/Knowledge-Graphs-Book/examples)
-17. [Building Knowledge Graphs: A Practitioner's Guide: Barrasa, Jesús, Webber, Jim: 9781098127107: Amazon.com: Books](https://www.amazon.com/Building-Knowledge-Graphs-Practitioners-Guide/dp/1098127102)
-18. [Free book: Building knowledge graphs: A practitioner's guide](https://neo4j.com/knowledge-graphs-practitioners-guide/)
-19. [Knowledge Graphs: Fundamentals, Techniques, and Applications: Kejriwal, Mayank, Knoblock, Craig A., Szekely, Pedro: 9780262045094: Books - Amazon.ca](https://www.amazon.ca/Knowledge-Graphs-Fundamentals-Techniques-Applications/dp/0262045095)
-20. [Knowledge Graphs: Fundamentals, Techniques, and Applications](https://bibbase.org/network/publication/kejriwal-knoblock-szekely-knowledgegraphsfundamentalstechniquesandapplications-2021)
-21. [Semantic Web for the Working Ontologist: Effective Modeling for Linked Data, Rdfs, and Owl (ACM Books) - Allemang, Dean; Hendler, Jim; Gandon, Fabien: 9781450376143 - AbeBooks](https://www.abebooks.com/9781450376143/Semantic-Web-Working-Ontologist-Effective-1450376142/plp)
-22. [Dean Allemang](https://en.wikipedia.org/wiki/Dean_Allemang)
-23. [Dados abertos conectados](https://ceweb.br/publicacao/livro-dados-abertos/)
-24. [Prefácio | Dados Abertos Conectados](https://ceweb.br/livros/dados-abertos-conectados//prefacio/)
-25. [Capítulo 6 – Conclusão | Dados Abertos Conectados](https://ceweb.br/livros/dados-abertos-conectados//capitulo-6/)
-26. [Knowledge Graphs for RAG - AI Courses - DeepLearning.AI](https://learn.deeplearning.ai/courses/knowledge-graphs-rag/lesson/mltr8/introduction)
-27. [Knowledge Graphs for RAG - DeepLearning.AI](https://www.deeplearning.ai/courses/knowledge-graphs-rag)
-28. [Agentic Knowledge Graph Construction - DeepLearning.AI](https://www.deeplearning.ai/courses/agentic-knowledge-graph-construction)
-29. [Building Knowledge Graphs with LLMs | GraphAcademy](https://graphacademy.neo4j.com/courses/llm-knowledge-graph-construction)
-30. [Knowledge Graphs - Foundations and Applications](https://open.hpi.de/courses/knowledgegraphs2023)
-31. [Free Video: Knowledge Graphs Seminar - Spring 2020 from Stanford University | Class Central](https://www.classcentral.com/course/youtube-cs520-knowledge-graphs-seminar-spring-2020-107770)
-32. [web.stanford.edu](https://web.stanford.edu/class/cs520)
-33. [1 1. Introdução | Guia de Web Semântica](https://ceweb.br/guias/web-semantica/capitulo-1/)
-34. [neosemantics (n10s): Neo4j RDF & Semantics toolkit - Neo4j Labs](https://neo4j.com/labs/neosemantics/)
-35. [User Guide: Knowledge Graph Builder — neo4j-graphrag-python documentation](https://neo4j.com/docs/neo4j-graphrag-python/current/user_guide_kg_builder.html)
-36. [Neo4j LLM Knowledge Graph Builder - Extract Nodes and Relationships from Unstructured Text - Neo4j Labs](https://neo4j.com/labs/genai-ecosystem/llm-graph-builder/)
-37. [Creating Knowledge Graphs from Unstructured Data - Developer Guides](https://neo4j.com/developer/genai-ecosystem/importing-graph-from-unstructured-data/)
-38. [langchain-neo4j · PyPI](https://pypi.org/project/langchain-neo4j/)
-39. [Using a Property Graph Index | Developer Documentation](https://developers.llamaindex.ai/python/framework/module_guides/indexing/lpg_index_guide/)
-40. [PreScience: A Dataset and Benchmark for Scientific Forecasting](https://arxiv.org/pdf/2602.20459)
-41. [GitHub - RDFLib/pySHACL: A Python validator for SHACL · GitHub](https://github.com/rdflib/pyshacl)
-42. [From RDF Graph Validation to RDF Dataset Validation with SHACL-DS | Springer Nature Link](https://link.springer.com/chapter/10.1007/978-3-032-25156-5_12)
-43. [The Metadata Model | DataHub](https://docs.datahub.com/docs/metadata-modeling/metadata-model)
-44. [About DataHub Lineage | DataHub](https://docs.datahub.com/docs/features/feature-guides/lineage)
-45. [ISO/IEC 39075 Database Language GQL 1 What is the database language GQL?](https://www.jtc1info.org/wp-content/uploads/2024/04/2024-Article-39075-Database-Language-GQL.docx.pdf)
-46. [ISO/IEC 39075:2024 - Information technology — Database languages — GQL](https://www.iso.org/standard/76120.html)
-47. [chinook-database/ at master · lerocha/chinook-database](https://github.com/lerocha/chinook-database?search=1)
-48. [sql-server-samples/samples/databases/northwind-pubs at master · microsoft/sql-server-samples](https://github.com/microsoft/sql-server-samples/tree/master/samples/databases/northwind-pubs)
-49. [MySQL :: Sakila Sample Database](https://dev.mysql.com/doc/sakila/en/)
-50. [Inep: Microdados do Censo Escolar da Educação Básica - Conjuntos de dados - Portal Brasileiro de Dados Abertos](https://dados.gov.br/dataset/inep-microdados-do-censo-escolar-da-educacao-basica)
-51. [Como usar as bases de dados do DATASUS – Mobilidade Ativa](https://mobilidadeativa.org.br/como-usar-as-bases-do-datasus/)
-52. [Google BigQuery (SQL) 101. Acesse diversas bases de dados públicas… | by Base dos Dados | basedosdados | Medium](https://medium.com/basedosdados/bigquery-101-8b39da1ce52b)
-53. [Servidores | Portal da Transparência](https://portaldatransparencia.gov.br/download-de-dados/servidores)
-54. [ENEM (Microdados) — INEP / MEC | Brazil Visible](https://brazilvisible.org/docs/apis/educacao/enem/)
-55. [ERROR: No compatible "n10s" plugin found for Neo4j 5.17.0. · Issue #7 · jbarrasa/goingmeta](https://github.com/jbarrasa/goingmeta/issues/7)
+## 11. Recursos por etapa
+
+Os links abaixo vêm dos documentos de referência, exceto os marcados com †. Esses são páginas oficiais conhecidas que não constavam nos arquivos e merecem conferência rápida.
+
+### Etapa 0: Preparação
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| Amazon Neptune Pricing | Preços oficiais | https://aws.amazon.com/neptune/pricing/ |
+| AWS Pricing Calculator † | Estimativa de custo | https://calculator.aws/ |
+| AWS Budgets † | Alarme de custo | https://aws.amazon.com/aws-cost-management/aws-budgets/ |
+| DataHub: modelo de metadados | Referência de catálogo | https://docs.datahub.com/docs/metadata-modeling/metadata-model |
+| DataHub: linhagem | Referência de catálogo | https://docs.datahub.com/docs/features/feature-guides/lineage |
+| SageMaker Catalog: linhagem via API | Documentação AWS | https://docs.aws.amazon.com/sagemaker-unified-studio/latest/userguide/datazone-data-lineage-apis.html |
+
+### Etapa A: Fundamentos
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| *Knowledge Graphs* (Hogan et al.), livro gratuito | Livro | https://kgbook.org/ |
+| Hogan et al., versão arXiv | Artigo | https://arxiv.org/abs/2003.02320 |
+| Exemplos do livro | Código | https://github.com/Knowledge-Graphs-Book/examples |
+| openHPI: Knowledge Graphs – Foundations and Applications | Curso gratuito | https://open.hpi.de/courses/knowledgegraphs2023 |
+| Guia de Web Semântica (Ceweb.br) | Guia em português | https://ceweb.br/guias/web-semantica/capitulo-1/ |
+| *Dados Abertos Conectados* (Isotani & Bittencourt) | Livro gratuito em português | https://ceweb.br/publicacao/livro-dados-abertos/ |
+| DeepLearning.AI: Knowledge Graphs for RAG | Curso curto | https://www.deeplearning.ai/courses/knowledge-graphs-rag |
+| Skill Builder: Amazon Neptune Getting Started | Curso gratuito AWS | https://skillbuilder.aws/learn/32ZQME32AH/amazon-neptune-getting-started/J78HZ8TNSS |
+| What Is Amazon Neptune? | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/intro.html |
+| Stanford CS520: Knowledge Graphs | Seminário | https://web.stanford.edu/class/cs520 |
+| Pan et al.: Unifying LLMs and Knowledge Graphs | Artigo | https://arxiv.org/abs/2306.08302 |
+| Edge et al.: GraphRAG (Microsoft) | Artigo | https://arxiv.org/abs/2404.16130 |
+
+### Etapa B: Modelagem e contrato
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| *Semantic Web for the Working Ontologist*, 3ª ed. | Livro | https://www.abebooks.com/9781450376143/Semantic-Web-Working-Ontologist-Effective-1450376142/plp |
+| Protégé † | Editor de ontologias | https://protege.stanford.edu/ |
+| SKOS Reference † | Especificação W3C | https://www.w3.org/TR/skos-reference/ |
+| PROV-O † | Especificação W3C | https://www.w3.org/TR/prov-o/ |
+| SHACL | Especificação W3C | https://www.w3.org/TR/shacl/ |
+| DCAT 3 | Especificação W3C | https://www.w3.org/TR/vocab-dcat-3/ |
+| RDB2RDF (Direct Mapping e R2RML) | Visão geral W3C | https://www.w3.org/2001/sw/wiki/RDB2RDF |
+| pySHACL | Biblioteca Python | https://github.com/RDFLib/pySHACL |
+| Model-driven graphs using OWL in Amazon Neptune | Blog AWS | https://aws.amazon.com/blogs/database/model-driven-graphs-using-owl-in-amazon-neptune/ |
+| Prescriptive Guidance: camada semântica e ontologia | Guia AWS | https://docs.aws.amazon.com/prescriptive-guidance/latest/semantic-layer-agentic-ai-ontology-reasoning-virtual-knowledge-graph/technology-tradeoffs-alternatives.html |
+| Boas práticas de IDs customizados | Documentação AWS | https://docs.aws.amazon.com/en_us/neptune/latest/userguide/best-practices-content-15.html |
+| Extensões openCypher (`~id`) | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/access-graph-opencypher-extensions.html |
+
+### Etapa C: Extração local
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| Pydantic † | Biblioteca Python | https://docs.pydantic.dev/ |
+| Glue API: GetTables † | Documentação AWS | https://docs.aws.amazon.com/glue/latest/webapi/API_GetTables.html |
+| Formatos de carga do Neptune | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/bulk-load-tutorial-format.html |
+| LlamaIndex: Property Graph com schema predefinido | Documentação | https://developers.llamaindex.ai/python/examples/property_graph/property_graph_advanced/ |
+| LlamaIndex: Property Graph Index | Documentação | https://developers.llamaindex.ai/python/framework/module_guides/indexing/lpg_index_guide/ |
+| llama-index-graph-stores-neptune | Pacote Python | https://pypi.org/project/llama-index-graph-stores-neptune/ |
+| Neo4j: Creating Knowledge Graphs from Unstructured Data | Guia conceitual | https://neo4j.com/developer/genai-ecosystem/importing-graph-from-unstructured-data/ |
+| Resolução de entidades por similaridade vetorial no Neptune | Blog AWS | https://aws.amazon.com/blogs/database/find-and-link-similar-entities-in-a-knowledge-graph-using-amazon-neptune-part-2-vector-similarity-search/ |
+| Create a Virtual Knowledge Graph (Neptune + S3, uso do Glue) | Blog AWS | https://aws.amazon.com/blogs/database/create-a-virtual-knowledge-graph-with-amazon-neptune-and-an-amazon-s3-data-lake/ |
+
+### Etapa D: Stack AWS
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| openCypher no Neptune | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/access-graph-opencypher.html |
+| Conformidade openCypher | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/feature-opencypher-compliance.html |
+| Compatibilidade com Neo4j | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/migration-compatibility.html |
+| Neptune Serverless: escalonamento de capacidade | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/neptune-serverless-capacity-scaling.html |
+| Boas práticas de custo com Neptune Serverless | Blog AWS | https://aws.amazon.com/blogs/database/use-cases-and-best-practices-to-optimize-cost-and-performance-with-amazon-neptune-serverless |
+| Public endpoints | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/neptune-public-endpoints.html |
+| Public endpoints (lançamento) | Blog AWS | https://aws.amazon.com/blogs/database/build-graph-applications-faster-with-amazon-neptune-public-endpoints/ |
+| IAM auth | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/iam-auth-connecting.html |
+| CDK: ServerlessScalingConfiguration | Documentação CDK | https://docs.aws.amazon.com/cdk/api/v2/docs/@aws-cdk_cfn-property-mixins.aws_neptune.CfnDBClusterPropsMixin.ServerlessScalingConfigurationProperty.html |
+| graph-notebook | Ferramenta | https://github.com/aws/graph-notebook |
+| Graph Explorer | Ferramenta | https://github.com/aws/graph-explorer |
+| Graph Explorer no Neptune | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/visualization-graph-explorer.html |
+| Workshop: Build Your First Graph Application | Workshop AWS | https://catalog.us-east-1.prod.workshops.aws/v2/workshops/2ae99bf2-10df-444f-a21f-8ad0537a9bdd/en-US |
+| Skill Builder: Amazon Neptune Learning Plan (com labs) | Trilha AWS | https://skillbuilder.aws/learning-plan/TKETRSFHHP/amazon-neptune-learning-plan-includes-labs/P3TDQT7SEE |
+| Descobrir e visualizar schemas no Neptune | Blog AWS | https://aws.amazon.com/blogs/database/discover-and-visualize-graph-schemas-in-amazon-neptune/ |
+
+### Etapa E: Projeto menor
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| Comando do bulk loader | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/load-api-reference-load.html |
+| Exemplo de carga no Neptune | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/bulk-load-data.html |
+| StartLoaderJob (Data API) | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/data-api/API_StartLoaderJob.html |
+| Bulk loader APIs (data plane) | Documentação AWS | https://docs.aws.amazon.com/neptune/latest/userguide/data-api-dp-loader.html |
+| Northwind (Microsoft) | Banco de exemplo | https://github.com/microsoft/sql-server-samples/tree/master/samples/databases/northwind-pubs |
+| Chinook | Banco de exemplo | https://github.com/lerocha/chinook-database |
+| Workshop: Building a Knowledge Graph with Neptune and Comprehend Events | Workshop AWS | https://catalog.workshops.aws/build-a-knowledge-graph/en-US |
+| Amazon Neptune Samples | Código | https://github.com/aws-samples/amazon-neptune-samples |
+| Linhagem com Glue, Neptune e Spline | Blog AWS | https://aws.amazon.com/blogs/big-data/build-data-lineage-for-data-lakes-using-aws-glue-amazon-neptune-and-spline/ |
+| Linhagem com Athena, Redshift, dbt e Neptune | Blog AWS | https://aws.amazon.com/blogs/big-data/building-end-to-end-data-lineage-for-one-time-and-complex-queries-using-amazon-athena-amazon-redshift-amazon-neptune-and-dbt |
+
+### Etapa F: Projeto final
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| LangChain: Neptune com openCypher | Documentação | https://docs.langchain.com/oss/python/integrations/graphs/amazon_neptune_open_cypher |
+| LlamaIndex: Property Graph com Neptune | Documentação | https://docs.llamaindex.ai/en/stable/examples/property_graph/property_graph_neptune/ |
+| GraphRAG Toolkit | Código AWS Labs | https://github.com/awslabs/graphrag-toolkit |
+| GraphRAG com Bedrock e Neptune (LlamaIndex) | Blog AWS | https://aws.amazon.com/blogs/database/using-knowledge-graphs-to-build-graphrag-applications-with-amazon-bedrock-and-amazon-neptune/ |
+| Neptune + IA generativa (amostras) | Código | https://github.com/aws-samples/amazon-neptune-generative-ai-samples |
+| Grafo de metadados e linhagem (Informatica) | Blog AWS | https://aws.amazon.com/blogs/database/how-informatica-cloud-data-governance-and-catalog-uses-amazon-neptune-for-knowledge-graphs |
+| SHACL na prática (CSC Generation) | Blog AWS | https://aws.amazon.com/blogs/database/how-csc-generation-powers-product-discovery-with-knowledge-graphs-using-amazon-neptune/ |
+| Raciocínio com RDFox + Neptune | Blog AWS | https://aws.amazon.com/blogs/database/use-semantic-reasoning-to-infer-new-facts-from-your-rdf-graph-by-integrating-rdfox-with-amazon-neptune |
+| Neptune Analytics: índice vetorial | Documentação AWS | https://docs.aws.amazon.com/neptune-analytics/latest/userguide/vector-index.html |
+| Neptune Analytics: topK.byEmbedding | Documentação AWS | https://docs.aws.amazon.com/neptune-analytics/latest/userguide/vectors.topK.byEmbedding.html |
+| Neptune Analytics: parar o grafo | Documentação AWS | https://docs.aws.amazon.com/neptune-analytics/latest/userguide/managing-stopping.html |
+| Neptune Analytics: boas práticas openCypher | Documentação AWS | https://docs.aws.amazon.com/neptune-analytics/latest/userguide/best-practices-content.html |
+| openCypher sobre RDF no Neptune Analytics | Blog AWS | https://aws.amazon.com/blogs/database/triple-your-knowledge-graph-speed-with-rdf-linked-data-and-opencypher-using-amazon-neptune-analytics/ |
+| Bedrock Knowledge Bases com grafos (para referência) | Documentação AWS | https://docs.aws.amazon.com/bedrock/latest/userguide/knowledge-base-build-graphs.html |
+| RAG workshop com Bedrock KB (módulo 06-graph-rag) | Workshop | https://github.com/aws-samples/rag-workshop-amazon-bedrock-knowledge-bases |
+
+### Etapa G: Qualidade
+
+| Recurso | Tipo | Link |
+|---|---|---|
+| Sequeda, Allemang & Jacob: benchmark de KG e acurácia de LLM | Artigo | https://arxiv.org/abs/2311.07509 |
+| Allemang & Sequeda: Ontologies to the Rescue! | Artigo | https://arxiv.org/html/2405.11706v1 |
+| pySHACL | Biblioteca Python | https://github.com/RDFLib/pySHACL |
+
+## 12. Próximos passos imediatos
+
+Na primeira semana, execute a Etapa 0 em paralelo com o início da Etapa A:
+
+1. confirmar com o time de cloud a elegibilidade ao free trial, o uso de public endpoints e o acesso ao Bedrock;
+2. configurar o alarme de billing;
+3. separar de 20 a 30 documentações reais;
+4. começar a leitura do kgbook.org e o curso de introdução ao Neptune no Skill Builder.
+
+Ao fim da primeira semana, escreva de 5 a 10 perguntas que o KG precisa responder. Elas vão guiar toda a modelagem da Etapa B.
+
+A principal pendência deste relatório é conhecer o formato, a localização e o volume das documentações. Com essa informação, o desenho do parser e a escolha entre bulk loader e `MERGE` incremental podem ser detalhados.
